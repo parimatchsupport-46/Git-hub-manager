@@ -9,7 +9,7 @@ const MAX_EDIT_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_TREE_ENTRIES = 100000;
 const els = Object.fromEntries([
   'app','loginScreen','loginForm','loginPassword','loginConfirm','vaultTitle','vaultDescription','vaultConfirmField','loginNotice','loginButton','logoutButton','repoSelect','refreshRepos','uploadPermission','folderInput','chooseFolder','folderName','folderSummary','fileCount','excludedCount','excludePatterns','uploadForm','uploadButton','uploadStatus','uploadProgress','progressLabel','progressPercent','progressBar','uploadNotice','repoLink','suggestButton','reviewChangesButton','changeReviewPanel','changeReviewSummary','changeReviewList','changeReviewSearch','selectChangedFiles','selectAllReviewFiles','clearReviewSelection','queueSelectedFiles','changeReviewSelectedCount','closeChangeReview',
-  'connectionBadge','repoSearch','activeAccountSelect','addAccountButton','settingsForm','settingsUsername','settingsToken','settingsOpenai','settingsStatus','saveSettings','testConnection','clearCredentials','managerMessage','managerNotice','fileList','emptyState','visibleCount','selectVisible','deleteSelected','selectedCount','deleteAll','breadcrumbs','refreshContents','filePreviewPanel','previewTitle','previewContent','closePreview','editorLanguage','editorPosition','editorFindReplace','editorWordWrap','editorCopyPath','editorDownload','createFolder','replaceFileInput','fileTypeFilter','fileSort'
+  'connectionBadge','repoSearch','activeAccountSelect','addAccountButton','settingsForm','settingsUsername','settingsToken','settingsOpenai','settingsStatus','saveSettings','testConnection','clearCredentials','managerMessage','managerNotice','fileList','emptyState','visibleCount','selectVisible','deleteSelected','selectedCount','deleteAll','breadcrumbs','refreshContents','filePreviewPanel','previewTitle','previewContent','closePreview','editorLanguage','editorPosition','editorFindReplace','editorWordWrap','editorCopyPath','editorDownload','createFolder','replaceFileInput','fileTypeFilter','fileSort','managerAddFiles','managerAddFolder','managerFilesInput','managerFolderInput','managerUploadPanel','managerUploadTarget','managerUploadSummary','managerUploadSelectAll','clearManagerUploads','managerUploadList','managerUploadCount','queueManagerUploads','closeManagerUpload'
 ].map(id => [id, document.getElementById(id)]));
 Object.assign(els, Object.fromEntries([
   'repoSelectUpload','repoSearchUpload','uploadPermissionMirror','homeNotice','fileSearch','createFile','refreshHistory','historySummary','historyList','historyEmpty','saveFileEdit','editorStatus','uploadModeReplace'
@@ -17,7 +17,7 @@ Object.assign(els, Object.fromEntries([
 const state = {
   db:null,key:null,vaultExists:false,credentials: { username: '', token: '', openaiKey: '' }, accounts:[],activeAccountId:null,addingAccount:false,returnAccountId:null,accountEpoch:0,repos: [], selectedRepo: null,
   files: [], currentDir: '', selectedPaths: new Set(), busy: false,
-  activityHistory: [], editorPath: null, editorSha: null, editorMode:'100644', editorOriginalContent:'', editorLoadSequence:0, replacementTargetPath:null, uploadJobs:[], uploadRunning:false, uploadRunner:null, reviewRows:[], reviewedRepoName:''
+  activityHistory: [], editorPath: null, editorSha: null, editorMode:'100644', editorOriginalContent:'', editorLoadSequence:0, replacementTargetPath:null, uploadJobs:[], uploadRunning:false, uploadRunner:null, reviewRows:[], reviewedRepoName:'', managerUploadRows:[], managerUploadTargetDir:'', managerUploadRepoName:''
 };
 
 function showNotice(element, message, type = 'info') {
@@ -46,6 +46,8 @@ function setBusy(value) {
   els.refreshContents.disabled = value;
   if(els.createFile)els.createFile.disabled=value||hasPendingRepoUpload();
   if(els.createFolder)els.createFolder.disabled=value||hasPendingRepoUpload();
+  if(els.managerAddFiles)els.managerAddFiles.disabled=value||!canWrite();
+  if(els.managerAddFolder)els.managerAddFolder.disabled=value||!canWrite();
   if(els.deleteSelected)els.deleteSelected.disabled=value||hasPendingRepoUpload()||!canWrite()||!state.selectedPaths.size;
   if(els.deleteAll)els.deleteAll.disabled=value||hasPendingRepoUpload()||!state.selectedRepo||!canWrite(state.selectedRepo)||!state.files.length;
   els.replaceFileInput.disabled=value;
@@ -103,8 +105,8 @@ async function createVault(passphrase){const salt=crypto.getRandomValues(new Uin
 async function unlockVault(passphrase,record){const iterations=record.iterations||KDF_ITERATIONS;state.key=await deriveVaultKey(passphrase,b64ToBytes(record.salt),iterations);const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:b64ToBytes(record.iv)},state.key,b64ToBytes(record.ciphertext));const saved=JSON.parse(new TextDecoder().decode(plain));if(Array.isArray(saved.accounts)){state.accounts=saved.accounts;state.activeAccountId=saved.activeAccountId||state.accounts[0]?.id||null;}else{const legacy=saved;if(legacy.username&&legacy.token){const migrated={...legacy,id:newAccountId()};state.accounts=[migrated];state.activeAccountId=migrated.id;}else{state.accounts=[];state.activeAccountId=null;}}state.addingAccount=false;state.credentials={...(state.accounts.find(a=>a.id===state.activeAccountId)||{username:'',token:'',openaiKey:'',selectedRepo:''})};state.vaultExists=true;await persistVaultPayload({schemaVersion:2,accounts:state.accounts,activeAccountId:state.activeAccountId});notifyAccounts();enterApp();}
 
 function enterApp(){els.loginScreen.hidden=true;els.app.hidden=false;els.loginPassword.value='';els.loginConfirm.value='';fillSettingsForm();if(state.credentials.token&&state.credentials.username){els.connectionBadge.querySelector('span').textContent='Connecting…';refreshRepositories();}else{els.connectionBadge.classList.add('offline');els.connectionBadge.querySelector('span').textContent='Setup needed';renderRepoOptions('Save GitHub credentials in Settings');goPage('settings');}}
-async function switchAccount(id){if(state.busy)return;const next=state.accounts.find(a=>a.id===id);if(!next||state.activeAccountId===id&&!state.addingAccount)return;if(state.editorPath&&editorIsDirty()&&!window.confirm(`Discard unsaved changes to “${state.editorPath}” before switching accounts?`)){notifyAccounts();return;}state.accountEpoch++;state.activeAccountId=id;state.addingAccount=false;state.returnAccountId=null;state.credentials={...next};state.repos=[];state.selectedRepo=null;state.files=[];state.currentDir='';state.selectedPaths.clear();state.reviewRows=[];state.reviewedRepoName='';els.changeReviewPanel.hidden=true;state.repoSearch='';if(els.repoSearch)els.repoSearch.value='';if(els.repoSearchUpload)els.repoSearchUpload.value='';els.filePreviewPanel.hidden=true;state.editorPath=null;state.editorSha=null;state.editorOriginalContent='';state.editorLoadSequence++;fillSettingsForm();renderRepoOptions('Connecting to selected account…');goPage('home');els.connectionBadge.classList.add('offline');els.connectionBadge.querySelector('span').textContent='Connecting…';await persistVaultPayload({schemaVersion:2,accounts:state.accounts,activeAccountId:state.activeAccountId});notifyAccounts();if(state.credentials.token)await refreshRepositories();else{els.connectionBadge.querySelector('span').textContent='Setup needed';goPage('settings');}}
-function addAccount(){if(state.busy||state.addingAccount)return;if(state.editorPath&&editorIsDirty()&&!window.confirm(`Discard unsaved changes to “${state.editorPath}” before adding an account?`))return;state.accountEpoch++;state.returnAccountId=state.activeAccountId;state.activeAccountId=null;state.addingAccount=true;state.credentials={username:'',token:'',openaiKey:'',selectedRepo:''};state.repos=[];state.selectedRepo=null;state.files=[];state.selectedPaths.clear();fillSettingsForm();setSettingsStatus('Add another GitHub account. Your existing saved accounts will stay connected.');els.connectionBadge.classList.add('offline');els.connectionBadge.querySelector('span').textContent='Adding account';goPage('settings');notifyAccounts();}
+async function switchAccount(id){if(state.busy)return;const next=state.accounts.find(a=>a.id===id);if(!next||state.activeAccountId===id&&!state.addingAccount)return;if(state.editorPath&&editorIsDirty()&&!window.confirm(`Discard unsaved changes to “${state.editorPath}” before switching accounts?`)){notifyAccounts();return;}state.accountEpoch++;state.activeAccountId=id;state.addingAccount=false;state.returnAccountId=null;state.credentials={...next};state.repos=[];state.selectedRepo=null;clearManagerUploadStage();state.files=[];state.currentDir='';state.selectedPaths.clear();state.reviewRows=[];state.reviewedRepoName='';els.changeReviewPanel.hidden=true;state.repoSearch='';if(els.repoSearch)els.repoSearch.value='';if(els.repoSearchUpload)els.repoSearchUpload.value='';els.filePreviewPanel.hidden=true;state.editorPath=null;state.editorSha=null;state.editorOriginalContent='';state.editorLoadSequence++;fillSettingsForm();renderRepoOptions('Connecting to selected account…');goPage('home');els.connectionBadge.classList.add('offline');els.connectionBadge.querySelector('span').textContent='Connecting…';await persistVaultPayload({schemaVersion:2,accounts:state.accounts,activeAccountId:state.activeAccountId});notifyAccounts();if(state.credentials.token)await refreshRepositories();else{els.connectionBadge.querySelector('span').textContent='Setup needed';goPage('settings');}}
+function addAccount(){if(state.busy||state.addingAccount)return;if(state.editorPath&&editorIsDirty()&&!window.confirm(`Discard unsaved changes to “${state.editorPath}” before adding an account?`))return;state.accountEpoch++;state.returnAccountId=state.activeAccountId;state.activeAccountId=null;state.addingAccount=true;state.credentials={username:'',token:'',openaiKey:'',selectedRepo:''};state.repos=[];state.selectedRepo=null;clearManagerUploadStage();state.files=[];state.selectedPaths.clear();fillSettingsForm();setSettingsStatus('Add another GitHub account. Your existing saved accounts will stay connected.');els.connectionBadge.classList.add('offline');els.connectionBadge.querySelector('span').textContent='Adding account';goPage('settings');notifyAccounts();}
 async function cancelAddAccount(){if(state.busy)return;const back=state.returnAccountId;state.addingAccount=false;state.activeAccountId=null;state.returnAccountId=null;const account=state.accounts.find(a=>a.id===back);state.credentials={username:'',token:'',openaiKey:'',selectedRepo:''};fillSettingsForm();notifyAccounts();if(account)await switchAccount(account.id);else goPage('settings');}
 function signOut(){if(state.uploadRunning){showNotice(els.homeNotice,'An upload is running in the background. Let it finish before signing out.','info');return;}if(state.editorPath&&editorIsDirty()&&!window.confirm(`Discard unsaved changes to “${state.editorPath}” and sign out?`))return;if(state.uploadJobs.some(job=>job.status==='queued')&&!window.confirm('There are queued uploads. Signing out will cancel them. Continue?'))return;state.uploadJobs=[];notifyUploadJobs();state.accountEpoch++;state.key=null;state.credentials={username:'',token:'',openaiKey:''};state.repos=[];state.selectedRepo=null;state.files=[];state.selectedPaths.clear();els.settingsUsername.value='';els.settingsToken.value='';els.settingsOpenai.value='';els.app.hidden=true;els.loginScreen.hidden=false;els.loginPassword.value='';els.loginConfirm.value='';els.connectionBadge.classList.add('offline');configureVaultScreen(true);els.loginPassword.focus();}
 async function submitVaultForm(event){event.preventDefault();clearNotice(els.loginNotice);const pass=els.loginPassword.value;if(pass.length<10)return showNotice(els.loginNotice,'Use a passphrase with at least 10 characters.','error');els.loginButton.disabled=true;try{if(state.vaultExists){const record=await readVaultRecord();await unlockVault(pass,record);}else{if(pass!==els.loginConfirm.value)return showNotice(els.loginNotice,'Passphrases do not match.','error');await createVault(pass);}}catch(error){state.key=null;showNotice(els.loginNotice,state.vaultExists?'That passphrase is incorrect or the vault is damaged.':'Could not create the vault: '+error.message,'error');}finally{els.loginButton.disabled=false;els.loginButton.textContent=state.vaultExists?'Unlock vault':'Create encrypted vault';}}
@@ -233,6 +235,8 @@ function updateSelectedRepoUI() {
   els.deleteAll.disabled = state.busy || repoBusy || !repo || !canWrite(repo) || state.files.length === 0;
   if(els.createFile)els.createFile.disabled=state.busy||repoBusy||!canWrite(repo);
   if(els.createFolder)els.createFolder.disabled=state.busy||repoBusy||!canWrite(repo);
+  if(els.managerAddFiles)els.managerAddFiles.disabled=state.busy||!canWrite(repo);
+  if(els.managerAddFolder)els.managerAddFolder.disabled=state.busy||!canWrite(repo);
 }
 
 // ---- Repository upload (single tree + commit, preserving other paths) ----
@@ -316,20 +320,20 @@ function enqueueUpload(event){
   const replaceMode=document.querySelector('input[name="uploadMode"]:checked')?.value==='replace';
   enqueueUploadEntries(included,projectName,replaceMode,{clearSource:true,operationLabel:replaceMode?'Replace':'Upload'});
 }
-function enqueueUploadEntries(included,projectName,replaceMode,{clearSource=false,operationLabel='Upload'}={}){
-  clearNotice(els.uploadNotice);els.repoLink.hidden=true;const repo=state.selectedRepo;
-  if(!repo)return showNotice(els.uploadNotice,'Select a repository first.','error');
-  if(!state.credentials.token)return showNotice(els.uploadNotice,'Connect and select the GitHub account to use for this upload.','error');
-  if(!canWrite(repo))return showNotice(els.uploadNotice,'This token has read-only access to the selected repository.','error');
-  if(!included.length)return showNotice(els.uploadNotice,'Select at least one included file.','error');
-  const huge=included.find(item=>item.file.size>MAX_FILE_BYTES);if(huge)return showNotice(els.uploadNotice,`“${huge.path}” exceeds the 95 MB per-file limit. Exclude or reduce it first.`,'error');
-  if(included.length>MAX_TREE_ENTRIES)return showNotice(els.uploadNotice,'GitHub tree limit is 100,000 entries; exclude some files and upload in batches.','error');
+function enqueueUploadEntries(included,projectName,replaceMode,{clearSource=false,operationLabel='Upload',noticeElement=els.uploadNotice}={}){
+  clearNotice(noticeElement);els.repoLink.hidden=true;const repo=state.selectedRepo;
+  if(!repo)return showNotice(noticeElement,'Select a repository first.','error');
+  if(!state.credentials.token)return showNotice(noticeElement,'Connect and select the GitHub account to use for this upload.','error');
+  if(!canWrite(repo))return showNotice(noticeElement,'This token has read-only access to the selected repository.','error');
+  if(!included.length)return showNotice(noticeElement,'Select at least one included file.','error');
+  const huge=included.find(item=>item.file.size>MAX_FILE_BYTES);if(huge)return showNotice(noticeElement,`“${huge.path}” exceeds the 95 MB per-file limit. Exclude or reduce it first.`,'error');
+  if(included.length>MAX_TREE_ENTRIES)return showNotice(noticeElement,'GitHub tree limit is 100,000 entries; exclude some files and upload in batches.','error');
   if(replaceMode&&!window.confirm(`Queue replacement for ${repo.full_name}? Tracked files not in “${projectName}” will be removed after this job checks the repository.`))return;
   const job={id:newAccountId(),repo:{...repo,owner:{...repo.owner}},accountId:state.activeAccountId,accountUsername:state.credentials.username,token:state.credentials.token,files:included.map(item=>({file:item.file,path:item.path})),projectName,replaceMode,operationLabel,status:'queued',progress:0,message:'Waiting in upload queue',error:'',createdAt:Date.now()};
   state.uploadJobs.push(job);notifyUploadJobs();
   // Start the worker before clearing the picker UI so a later UI error cannot strand a queued job.
   void processUploadQueue();
-  showNotice(els.uploadNotice,`“${projectName}” (${included.length} selected file${included.length===1?'':'s'}) added to the background queue. You can keep working.`,'success');
+  showNotice(noticeElement,`“${projectName}” (${included.length} selected file${included.length===1?'':'s'}) added to the background queue. You can keep working.`,'success');
   if(clearSource){selectedLocalFiles=[];selectedProjectName='';state.reviewRows=[];state.reviewedRepoName='';els.folderName.textContent='Select a project folder';els.folderHelp.textContent='Choose a project folder from your device.';els.folderSummary.hidden=true;els.changeReviewPanel.hidden=true;els.uploadProgress.hidden=true;updateLocalSelection();}
 }
 
@@ -472,6 +476,45 @@ function renderFileList() {
   }
   updateSelectedCount();updateSelectedRepoUI();
 }
+function stageManagerFiles(fileList,preserveTree){
+  const picked=Array.from(fileList||[]);if(!picked.length)return;
+  if(!state.selectedRepo)return showNotice(els.managerNotice,'Select a repository before staging files.','error');
+  if(!canWrite())return showNotice(els.managerNotice,'This token has read-only access; choose a repository with write access.','error');
+  if(state.managerUploadRows.length&&state.managerUploadRepoName!==state.selectedRepo.full_name){state.managerUploadRows=[];state.managerUploadTargetDir='';}
+  if(!state.managerUploadRows.length){state.managerUploadTargetDir=state.currentDir;state.managerUploadRepoName=state.selectedRepo.full_name;}
+  const base=state.managerUploadTargetDir;const staged=new Map(state.managerUploadRows.map(row=>[row.path,row]));
+  for(const file of picked){
+    const raw=(preserveTree?(file.webkitRelativePath||file.name):file.name).replace(/\\/g,'/').replace(/^\.\//,'');const parts=raw.split('/').filter(Boolean);const relative=preserveTree&&parts.length>1?parts.slice(1).join('/'):parts.join('/');
+    if(!relative||relative.split('/').some(part=>part==='.'||part==='..'))continue;
+    const path=[base,relative].filter(Boolean).join('/');const remote=state.files.some(item=>item.path===path);const prior=staged.get(path);
+    staged.set(path,{file,path,status:remote?'replace':'new',checked:file.size<=MAX_FILE_BYTES,tooLarge:file.size>MAX_FILE_BYTES});
+    if(prior&&prior.checked)staged.get(path).checked=file.size<=MAX_FILE_BYTES;
+  }
+  state.managerUploadRows=[...staged.values()].sort((a,b)=>a.path.localeCompare(b.path));renderManagerUploadReview();
+}
+function renderManagerUploadReview(){
+  const rows=state.managerUploadRows;els.managerUploadPanel.hidden=!rows.length;els.managerUploadTarget.textContent=state.managerUploadTargetDir?`/${state.managerUploadTargetDir}/`:'Repository root';
+  const replace=rows.filter(row=>row.status==='replace').length,newFiles=rows.length-replace,tooLarge=rows.filter(row=>row.tooLarge).length,selected=rows.filter(row=>row.checked&&!row.tooLarge).length;
+  els.managerUploadSummary.textContent=`${rows.length} staged · ${newFiles} new · ${replace} will replace matching paths${tooLarge?` · ${tooLarge} exceed the 95 MB per-file limit`:''}. Existing unrelated repository files stay untouched.`;
+  els.managerUploadCount.textContent=`${selected} of ${rows.length} selected`;
+  els.managerUploadSelectAll.checked=rows.length>0&&rows.every(row=>row.checked&&!row.tooLarge);els.managerUploadSelectAll.indeterminate=rows.some(row=>row.checked)&&!els.managerUploadSelectAll.checked;
+  els.queueManagerUploads.disabled=!selected||!canWrite()||state.managerUploadRepoName!==state.selectedRepo?.full_name;
+  els.managerUploadList.replaceChildren();const fragment=document.createDocumentFragment();
+  rows.forEach((row,index)=>{const item=document.createElement('div');item.className=`manager-upload-row${row.tooLarge?' is-too-large':''}`;const check=document.createElement('input');check.type='checkbox';check.checked=row.checked;check.disabled=row.tooLarge;check.dataset.managerUploadIndex=String(index);check.setAttribute('aria-label',`Select ${row.path}`);const path=document.createElement('code');path.textContent=row.path;path.title=row.path;const meta=document.createElement('span');meta.className=`manager-upload-badge ${row.tooLarge?'badge-too-large':row.status==='replace'?'badge-replace':'badge-new'}`;meta.textContent=row.tooLarge?'Over 95 MB':row.status==='replace'?'Replace':'New';const size=document.createElement('small');size.textContent=formatSize(row.file.size);const remove=makeButton('Remove','text-action danger',()=>{state.managerUploadRows.splice(index,1);renderManagerUploadReview();},`Remove ${row.path} from staged upload`,'trash');item.append(check,path,meta,size,remove);fragment.append(item);});
+  els.managerUploadList.append(fragment);
+}
+function clearManagerUploadStage(){state.managerUploadRows=[];state.managerUploadTargetDir='';state.managerUploadRepoName='';renderManagerUploadReview();}
+function queueManagerUpload(){
+  const rows=state.managerUploadRows.filter(row=>row.checked);if(!rows.length)return showNotice(els.managerNotice,'Select at least one staged file.','error');
+  if(state.managerUploadRepoName!==state.selectedRepo?.full_name)return showNotice(els.managerNotice,'Repository changed. Clear and stage these files again for the selected repository.','error');
+  if(!canWrite())return showNotice(els.managerNotice,'This token cannot write to the selected repository.','error');
+  const tooLarge=rows.find(row=>row.file.size>MAX_FILE_BYTES);if(tooLarge)return showNotice(els.managerNotice,`“${tooLarge.path}” exceeds the 95 MB per-file limit.`,'error');
+  const overwrite=rows.filter(row=>row.status==='replace').length;const destination=state.managerUploadTargetDir?`/${state.managerUploadTargetDir}/`:'repository root';
+  if(!window.confirm(`Queue ${rows.length} file${rows.length===1?'':'s'} into ${destination}? ${overwrite} existing path${overwrite===1?' will':'s will'} be replaced; unrelated repository files will be kept.`))return;
+  const priorCount=state.uploadJobs.length;enqueueUploadEntries(rows.map(row=>({file:row.file,path:row.path})),`Files → ${destination}`,false,{operationLabel:'Files/folder upload',noticeElement:els.managerNotice});
+  if(state.uploadJobs.length>priorCount)clearManagerUploadStage();
+}
+
 function renderSelectAllState(files=directEntries(state.currentDir).files){els.selectVisible.checked=files.length>0&&files.every(file=>state.selectedPaths.has(file.path));els.selectVisible.indeterminate=files.some(file=>state.selectedPaths.has(file.path))&&!els.selectVisible.checked;}
 function updateSelectedCount(){els.selectedCount.textContent=state.selectedPaths.size?`(${state.selectedPaths.size})`:'';els.deleteSelected.disabled=!canWrite()||state.selectedPaths.size===0||state.busy;}
 async function ensureCodeEditor(){if(window.GHPMCodeEditor)return window.GHPMCodeEditor;const {mountCodeEditor}=await import('./src/code-editor.js');const mount=document.getElementById('codeEditorMount');if(!mount)throw new Error('The code editor could not be mounted.');window.GHPMCodeEditor=mountCodeEditor(mount);return window.GHPMCodeEditor;}
@@ -690,7 +733,7 @@ document.querySelectorAll('[data-go]').forEach(button=>button.addEventListener('
 [els.repoSelect,els.repoSelectUpload].filter(Boolean).forEach(select=>select.addEventListener('change',()=>{
   const nextRepo=state.repos.find(repo=>repo.full_name===select.value)||null;
   if(state.editorPath&&editorIsDirty()&&state.selectedRepo?.full_name!==nextRepo?.full_name&&!window.confirm(`Discard unsaved changes to “${state.editorPath}” before switching repositories?`)){[els.repoSelect,els.repoSelectUpload].filter(Boolean).forEach(item=>item.value=state.selectedRepo?.full_name||'');return;}
-  state.selectedRepo=nextRepo;
+  state.selectedRepo=nextRepo;clearManagerUploadStage();
   state.credentials.selectedRepo=state.selectedRepo?.full_name||'';state.files=[];state.currentDir='';state.selectedPaths.clear();state.reviewRows=[];state.reviewedRepoName='';els.changeReviewPanel.hidden=true;els.filePreviewPanel.hidden=true;state.editorPath=null;state.editorSha=null;state.editorOriginalContent='';state.editorLoadSequence++;
   updateSelectedRepoUI();if(state.selectedRepo&&document.querySelector('[data-page-panel="manager"]').classList.contains('active'))refreshContents();
   if(state.selectedRepo&&document.querySelector('[data-page-panel="history"]').classList.contains('active'))refreshHistory();
@@ -715,6 +758,13 @@ els.refreshContents.addEventListener('click',refreshContents);
 els.refreshHistory.addEventListener('click',refreshHistory);
 [els.fileSearch,els.fileTypeFilter,els.fileSort].filter(Boolean).forEach(control=>control.addEventListener(control===els.fileSearch?'input':'change',renderFileList));
 els.createFile.addEventListener('click',createFile);els.createFolder.addEventListener('click',createFolder);
+els.managerAddFiles.addEventListener('click',()=>{els.managerFilesInput.value='';els.managerFilesInput.click();});
+els.managerAddFolder.addEventListener('click',()=>{els.managerFolderInput.value='';els.managerFolderInput.click();});
+els.managerFilesInput.addEventListener('change',()=>{const files=Array.from(els.managerFilesInput.files||[]);els.managerFilesInput.value='';stageManagerFiles(files,false);});
+els.managerFolderInput.addEventListener('change',()=>{const files=Array.from(els.managerFolderInput.files||[]);els.managerFolderInput.value='';stageManagerFiles(files,true);});
+els.managerUploadSelectAll.addEventListener('change',()=>{state.managerUploadRows.forEach(row=>row.checked=els.managerUploadSelectAll.checked&&!row.tooLarge);renderManagerUploadReview();});
+els.managerUploadList.addEventListener('change',event=>{const input=event.target.closest('[data-manager-upload-index]');if(!input)return;const row=state.managerUploadRows[Number(input.dataset.managerUploadIndex)];if(row)row.checked=input.checked;renderManagerUploadReview();});
+els.queueManagerUploads.addEventListener('click',queueManagerUpload);els.clearManagerUploads.addEventListener('click',clearManagerUploadStage);els.closeManagerUpload.addEventListener('click',clearManagerUploadStage);
 els.replaceFileInput.addEventListener('change',()=>{const file=els.replaceFileInput.files?.[0];els.replaceFileInput.value='';void uploadReplacement(file);});
 window.addEventListener('ghpm:editor-state',event=>{const detail=event.detail||{};if(detail.value!==undefined)els.previewContent.value=detail.value;els.editorLanguage.textContent=detail.language||'Plain text';els.editorPosition.textContent=`Ln ${detail.line||1}, Col ${detail.column||1}`;const chars=detail.charLength||0,tooLarge=chars>MAX_EDIT_FILE_BYTES;els.saveFileEdit.disabled=!canWrite()||hasPendingRepoUpload()||!detail.dirty||state.busy||tooLarge;els.editorStatus.textContent=tooLarge?'Editor save limit is about 10 MB of text. Reduce the file or use Replace to upload a file under the per-file limit.':hasPendingRepoUpload()?'A project upload for this repository is queued/running. Save after it finishes to avoid commit conflicts.':detail.dirty?`Unsaved changes · about ${formatSize(chars)} · Ctrl/Cmd+S to commit`:'No unsaved changes · search, edit, then save to commit on GitHub.';});
 window.addEventListener('ghpm:editor-save',()=>{if(!els.filePreviewPanel.hidden&&!els.saveFileEdit.disabled)void saveEditedFile();});
