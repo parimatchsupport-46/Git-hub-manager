@@ -16,7 +16,7 @@ Object.assign(els, Object.fromEntries([
 const state = {
   db:null,key:null,vaultExists:false,credentials: { username: '', token: '', openaiKey: '' }, accounts:[],activeAccountId:null,addingAccount:false,returnAccountId:null,accountEpoch:0,repos: [], selectedRepo: null,
   files: [], currentDir: '', selectedPaths: new Set(), busy: false,
-  activityHistory: [], editorPath: null, editorSha: null, uploadJobs:[], uploadRunning:false, reviewRows:[], reviewedRepoName:''
+  activityHistory: [], editorPath: null, editorSha: null, uploadJobs:[], uploadRunning:false, uploadRunner:null, reviewRows:[], reviewedRepoName:''
 };
 
 function showNotice(element, message, type = 'info') {
@@ -107,19 +107,20 @@ async function submitVaultForm(event){event.preventDefault();clearNotice(els.log
 async function githubRequest(path, options = {}, tokenOverride = '') {
   const token = tokenOverride || state.credentials.token;
   if (!token) throw new Error('Save a GitHub token in Settings first.');
-  let response;
+  let response;const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),60000);
   try {
     response = await fetch(`${API_ROOT}${path}`, {
-      ...options,
+      ...options,signal:options.signal||controller.signal,
       headers: {
         Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`,
         'X-GitHub-Api-Version': '2022-11-28',
         ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...(options.headers || {})
       }
     });
-  } catch {
+  } catch (error) {
+    if(error?.name==='AbortError')throw new Error(`GitHub request timed out after 60 seconds (${options.method||'GET'} ${path}). Check your connection, then retry the failed job.`);
     throw new Error('Could not reach GitHub. Check your internet connection and browser network permissions.');
-  }
+  } finally { clearTimeout(timer); }
   const raw = await response.text();
   let data = {};
   try { data = raw ? JSON.parse(raw) : {}; } catch { data = { message: raw }; }
@@ -314,9 +315,11 @@ function enqueueUploadEntries(included,projectName,replaceMode,{clearSource=fals
   if(included.length>MAX_TREE_ENTRIES)return showNotice(els.uploadNotice,'GitHub tree limit is 100,000 entries; exclude some files and upload in batches.','error');
   if(replaceMode&&!window.confirm(`Queue replacement for ${repo.full_name}? Tracked files not in “${projectName}” will be removed after this job checks the repository.`))return;
   const job={id:newAccountId(),repo:{...repo,owner:{...repo.owner}},accountId:state.activeAccountId,accountUsername:state.credentials.username,token:state.credentials.token,files:included.map(item=>({file:item.file,path:item.path})),projectName,replaceMode,operationLabel,status:'queued',progress:0,message:'Waiting in upload queue',error:'',createdAt:Date.now()};
-  state.uploadJobs.push(job);notifyUploadJobs();showNotice(els.uploadNotice,`“${projectName}” (${included.length} selected file${included.length===1?'':'s'}) added to the background queue. You can keep working.`,'success');
+  state.uploadJobs.push(job);notifyUploadJobs();
+  // Start the worker before clearing the picker UI so a later UI error cannot strand a queued job.
+  void processUploadQueue();
+  showNotice(els.uploadNotice,`“${projectName}” (${included.length} selected file${included.length===1?'':'s'}) added to the background queue. You can keep working.`,'success');
   if(clearSource){selectedLocalFiles=[];selectedProjectName='';state.reviewRows=[];state.reviewedRepoName='';els.folderName.textContent='Select a project folder';els.folderHelp.textContent='Choose a project folder from your device.';els.folderSummary.hidden=true;els.changeReviewPanel.hidden=true;els.uploadProgress.hidden=true;updateLocalSelection();}
-  processUploadQueue();
 }
 
 async function runUploadJob(job){
@@ -354,13 +357,30 @@ async function runUploadJob(job){
   job.repoUrl=`${repo.html_url}/tree/${branch.split('/').map(encodeURIComponent).join('/')}`;
   if(state.activeAccountId===job.accountId&&state.selectedRepo?.full_name===repo.full_name&&document.querySelector('[data-page-panel="manager"]').classList.contains('active'))refreshContents();
 }
-async function processUploadQueue(){
-  if(state.uploadRunning)return;state.uploadRunning=true;
-  try{while(true){const job=state.uploadJobs.find(item=>item.status==='queued');if(!job)break;job.status='running';job.message='Starting…';notifyUploadJobs();try{await runUploadJob(job);job.status='complete';job.progress=100;}catch(error){job.status='failed';job.error=error.message;job.message='Upload needs attention';}notifyUploadJobs();}}
-  finally{state.uploadRunning=false;notifyUploadJobs();}
+function processUploadQueue(){
+  if(state.uploadRunner)return state.uploadRunner;
+  state.uploadRunning=true;
+  const runner=Promise.resolve().then(async()=>{
+    while(true){
+      const job=state.uploadJobs.find(item=>item.status==='queued');if(!job)break;
+      job.status='running';job.message='Starting…';notifyUploadJobs();
+      try{await runUploadJob(job);job.status='complete';job.progress=100;}
+      catch(error){job.status='failed';job.error=error?.message||'Unexpected upload error.';job.message='Upload needs attention';}
+      notifyUploadJobs();
+    }
+  }).catch(error=>{
+    const orphan=state.uploadJobs.find(item=>item.status==='running');
+    if(orphan){orphan.status='failed';orphan.error=error?.message||'The upload worker stopped unexpectedly. Retry this job.';orphan.message='Upload needs attention';}
+    console.error('Upload queue worker stopped:',error);
+  }).finally(()=>{
+    state.uploadRunning=false;state.uploadRunner=null;notifyUploadJobs();
+    // A newly queued item must not be stranded if a worker exits unexpectedly.
+    if(state.uploadJobs.some(item=>item.status==='queued'))setTimeout(()=>{void processUploadQueue();},0);
+  });
+  state.uploadRunner=runner;notifyUploadJobs();return runner;
 }
 function clearCompletedUploadJobs(){state.uploadJobs=state.uploadJobs.filter(job=>job.status==='queued'||job.status==='running');notifyUploadJobs();}
-function retryUploadJob(id){const job=state.uploadJobs.find(item=>item.id===id&&item.status==='failed');if(!job)return;job.status='queued';job.progress=0;job.error='';job.message='Waiting in upload queue';notifyUploadJobs();processUploadQueue();}
+function retryUploadJob(id){const job=state.uploadJobs.find(item=>item.id===id&&item.status==='failed');if(!job)return;job.status='queued';job.progress=0;job.error='';job.message='Waiting in upload queue';notifyUploadJobs();void processUploadQueue();}
 window.GHPMUploads={retry:retryUploadJob,clearCompleted:clearCompletedUploadJobs};
 window.addEventListener('beforeunload',event=>{if(state.uploadRunning||state.uploadJobs.some(job=>job.status==='queued')){event.preventDefault();event.returnValue='';}});
 
@@ -626,7 +646,7 @@ els.closeChangeReview.addEventListener('click',()=>{els.changeReviewPanel.hidden
 els.chooseFolder.addEventListener('click',()=>els.folderInput.click());
 els.folderInput.addEventListener('change',()=>{
   selectedLocalFiles=Array.from(els.folderInput.files||[]);const path=selectedLocalFiles[0]?.webkitRelativePath||'';selectedProjectName=selectedLocalFiles.length?(path.split('/')[0]||'project'):'';
-  els.folderName.textContent=selectedLocalFiles.length?(selectedProjectName||'Selected folder'):'Select a project folder';els.folderHelp.textContent='Folder structure is preserved. Folder structure is preserved.';els.folderInput.value='';
+  els.folderName.textContent=selectedLocalFiles.length?(selectedProjectName||'Selected folder'):'Select a project folder';els.folderHelp.textContent='Folder structure is preserved; nested paths are kept.';els.folderInput.value='';
   clearNotice(els.uploadNotice);els.uploadProgress.hidden=true;els.repoLink.hidden=true;updateLocalSelection();
 });
 els.excludePatterns.addEventListener('input',()=>{state.reviewRows=[];state.reviewedRepoName='';els.changeReviewPanel.hidden=true;updateLocalSelection();});els.uploadForm.addEventListener('submit',enqueueUpload);document.getElementById('suggestButton').addEventListener('click',suggestExclusions);
