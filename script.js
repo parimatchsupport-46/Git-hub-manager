@@ -246,11 +246,26 @@ function parsePatterns() { return els.excludePatterns.value.split(/\r?\n/).map(x
 function globRegex(pattern) { return new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g,'\\$&').replace(/\*/g,'.*').replace(/\?/g,'.')}$`,'i'); }
 function isExcluded(path, patterns) { return patterns.some(pattern => { const re=globRegex(pattern); return re.test(path)||path.split('/').some(part=>re.test(part)); }); }
 function selectedSourceCount(){return selectedLocalFiles.length;}
+function isGitMetadataPath(path){return String(path||'').split('/').some(part=>part.toLowerCase()==='.git');}
+function normalizeGitTreePath(input){
+  if(typeof input!=='string'||!input)return {path:'',error:'path is empty'};
+  const path=input.split(String.fromCharCode(92)).join('/');
+  if(path.startsWith('/')||(/^[A-Za-z]:$/.test(path.slice(0,2))&&path[2]==='/'))return {path,error:'absolute paths are not allowed'};
+  if(path.endsWith('/'))return {path,error:'path ends with a slash'};
+  if([...path].some(char=>char.charCodeAt(0)<32))return {path,error:'path contains a control character'};
+  const parts=path.split('/');if(parts.some(part=>!part))return {path,error:'path contains an empty component'};
+  if(parts.some(part=>part==='..'))return {path,error:'path contains a .. component'};
+  const normalized=parts.filter(part=>part!=='.').join('/');
+  if(!normalized)return {path:'',error:'path resolves to the repository root'};
+  if(isGitMetadataPath(normalized))return {path:normalized,error:'.git metadata cannot be uploaded to a repository tree'};
+  return {path:normalized,error:''};
+}
+function gitTreePathError(input){return normalizeGitTreePath(input).error;}
 function selectedPathsForSuggestions(){return selectedLocalFiles.map(file=>{const raw=file.webkitRelativePath||file.name;const parts=raw.split('/');return parts.length>1?parts.slice(1).join('/'):raw;});}
 function includedLocalFiles() {
   const patterns=parsePatterns();
-  const entries=selectedLocalFiles.map(file=>{const raw=file.webkitRelativePath||file.name;const parts=raw.split('/');return {file,path:parts.length>1?parts.slice(1).join('/'):raw};});
-  return entries.filter(x=>x.path&&!isExcluded(x.path,patterns));
+  const entries=selectedLocalFiles.map(file=>{const raw=file.webkitRelativePath||file.name;const parts=raw.split('/');const normalized=normalizeGitTreePath(parts.length>1?parts.slice(1).join('/'):raw);return {file,path:normalized.path,pathError:normalized.error};});
+  return entries.filter(item=>item.path&&!item.pathError&&!isExcluded(item.path,patterns));
 }
 function updateLocalSelection() {
   const included=includedLocalFiles();const total=selectedSourceCount();const excluded=total-included.length;
@@ -326,6 +341,7 @@ function enqueueUploadEntries(included,projectName,replaceMode,{clearSource=fals
   if(!state.credentials.token)return showNotice(noticeElement,'Connect and select the GitHub account to use for this upload.','error');
   if(!canWrite(repo))return showNotice(noticeElement,'This token has read-only access to the selected repository.','error');
   if(!included.length)return showNotice(noticeElement,'Select at least one included file.','error');
+  for(const item of included){const normalized=normalizeGitTreePath(item.path);if(normalized.error)return showNotice(noticeElement,`Cannot upload “${item.path}”: ${normalized.error}. Remove or rename that path and try again.`,'error');item.path=normalized.path;}
   const huge=included.find(item=>item.file.size>MAX_FILE_BYTES);if(huge)return showNotice(noticeElement,`“${huge.path}” exceeds the 95 MB per-file limit. Exclude or reduce it first.`,'error');
   if(included.length>MAX_TREE_ENTRIES)return showNotice(noticeElement,'GitHub tree limit is 100,000 entries; exclude some files and upload in batches.','error');
   if(replaceMode&&!window.confirm(`Queue replacement for ${repo.full_name}? Tracked files not in “${projectName}” will be removed after this job checks the repository.`))return;
@@ -340,6 +356,7 @@ function enqueueUploadEntries(included,projectName,replaceMode,{clearSource=fals
 async function runUploadJob(job){
   const request=(path,options={})=>githubRequest(path,options,job.token);
   const repo=job.repo;const included=job.files;const projectName=job.projectName;const replaceMode=job.replaceMode;
+  for(const item of included){const normalized=normalizeGitTreePath(item.path);if(normalized.error)throw new Error(`Cannot upload “${item.path}”: ${normalized.error}.`);item.path=normalized.path;}
   const progress=(value,message)=>updateUploadJob(job.id,{progress:Math.max(0,Math.min(100,Math.round(value))),message});
   let bootstrappedPath=null;
   progress(1,'Checking repository access…');
@@ -482,15 +499,19 @@ function stageManagerFiles(fileList,preserveTree){
   if(!canWrite())return showNotice(els.managerNotice,'This token has read-only access; choose a repository with write access.','error');
   if(state.managerUploadRows.length&&state.managerUploadRepoName!==state.selectedRepo.full_name){state.managerUploadRows=[];state.managerUploadTargetDir='';}
   if(!state.managerUploadRows.length){state.managerUploadTargetDir=state.currentDir;state.managerUploadRepoName=state.selectedRepo.full_name;}
-  const base=state.managerUploadTargetDir;const staged=new Map(state.managerUploadRows.map(row=>[row.path,row]));
+  const base=state.managerUploadTargetDir;const staged=new Map(state.managerUploadRows.map(row=>[row.path,row]));let ignoredGit=0;const invalid=[];
   for(const file of picked){
-    const raw=(preserveTree?(file.webkitRelativePath||file.name):file.name).replace(/\\/g,'/').replace(/^\.\//,'');const parts=raw.split('/').filter(Boolean);const relative=preserveTree&&parts.length>1?parts.slice(1).join('/'):parts.join('/');
-    if(!relative||relative.split('/').some(part=>part==='.'||part==='..'))continue;
-    const path=[base,relative].filter(Boolean).join('/');const remote=state.files.some(item=>item.path===path);const prior=staged.get(path);
+    const raw=(preserveTree?(file.webkitRelativePath||file.name):file.name).split(String.fromCharCode(92)).join('/').replace(/^\.\//,'');const parts=raw.split('/').filter(Boolean);const relative=preserveTree&&parts.length>1?parts.slice(1).join('/'):parts.join('/');
+    if(!relative)continue;const candidate=[base,relative].filter(Boolean).join('/');
+    if(isGitMetadataPath(candidate)){ignoredGit++;continue;}
+    const normalized=normalizeGitTreePath(candidate);if(normalized.error){invalid.push(`${candidate} (${normalized.error})`);continue;}
+    const path=normalized.path;const remote=state.files.some(item=>item.path===path);const prior=staged.get(path);
     staged.set(path,{file,path,status:remote?'replace':'new',checked:file.size<=MAX_FILE_BYTES,tooLarge:file.size>MAX_FILE_BYTES});
     if(prior&&prior.checked)staged.get(path).checked=file.size<=MAX_FILE_BYTES;
   }
   state.managerUploadRows=[...staged.values()].sort((a,b)=>a.path.localeCompare(b.path));renderManagerUploadReview();
+  if(invalid.length)showNotice(els.managerNotice,`Skipped invalid paths: ${invalid.slice(0,3).join('; ')}${invalid.length>3?` and ${invalid.length-3} more`:''}.`,'error');
+  else if(ignoredGit)showNotice(els.managerNotice,`Ignored ${ignoredGit} .git metadata item${ignoredGit===1?'':'s'}; GitHub repository metadata must not be uploaded as project files.`,'info');
 }
 function renderManagerUploadReview(){
   const rows=state.managerUploadRows;els.managerUploadPanel.hidden=!rows.length;els.managerUploadTarget.textContent=state.managerUploadTargetDir?`/${state.managerUploadTargetDir}/`:'Repository root';
