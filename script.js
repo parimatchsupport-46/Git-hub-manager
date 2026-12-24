@@ -5,10 +5,11 @@
 const API_ROOT = 'https://api.github.com';
 const DB_NAME='github-manager-vault';const DB_STORE='encrypted-settings';const VAULT_ID='main';const KDF_ITERATIONS=310000;let vaultWriteQueue=Promise.resolve();
 const MAX_FILE_BYTES = 95 * 1024 * 1024;
+const MAX_EDIT_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_TREE_ENTRIES = 100000;
 const els = Object.fromEntries([
   'app','loginScreen','loginForm','loginPassword','loginConfirm','vaultTitle','vaultDescription','vaultConfirmField','loginNotice','loginButton','logoutButton','repoSelect','refreshRepos','uploadPermission','folderInput','chooseFolder','folderName','folderSummary','fileCount','excludedCount','excludePatterns','uploadForm','uploadButton','uploadStatus','uploadProgress','progressLabel','progressPercent','progressBar','uploadNotice','repoLink','suggestButton','reviewChangesButton','changeReviewPanel','changeReviewSummary','changeReviewList','changeReviewSearch','selectChangedFiles','selectAllReviewFiles','clearReviewSelection','queueSelectedFiles','changeReviewSelectedCount','closeChangeReview',
-  'connectionBadge','repoSearch','activeAccountSelect','addAccountButton','settingsForm','settingsUsername','settingsToken','settingsOpenai','settingsStatus','saveSettings','testConnection','clearCredentials','managerMessage','managerNotice','fileList','emptyState','visibleCount','selectVisible','deleteSelected','selectedCount','deleteAll','breadcrumbs','refreshContents','filePreviewPanel','previewTitle','previewContent','closePreview'
+  'connectionBadge','repoSearch','activeAccountSelect','addAccountButton','settingsForm','settingsUsername','settingsToken','settingsOpenai','settingsStatus','saveSettings','testConnection','clearCredentials','managerMessage','managerNotice','fileList','emptyState','visibleCount','selectVisible','deleteSelected','selectedCount','deleteAll','breadcrumbs','refreshContents','filePreviewPanel','previewTitle','previewContent','closePreview','editorLanguage','editorPosition','editorFindReplace','editorWordWrap','editorCopyPath','editorDownload','createFolder','replaceFileInput','fileTypeFilter','fileSort'
 ].map(id => [id, document.getElementById(id)]));
 Object.assign(els, Object.fromEntries([
   'repoSelectUpload','repoSearchUpload','uploadPermissionMirror','homeNotice','fileSearch','createFile','refreshHistory','historySummary','historyList','historyEmpty','saveFileEdit','editorStatus','uploadModeReplace'
@@ -16,7 +17,7 @@ Object.assign(els, Object.fromEntries([
 const state = {
   db:null,key:null,vaultExists:false,credentials: { username: '', token: '', openaiKey: '' }, accounts:[],activeAccountId:null,addingAccount:false,returnAccountId:null,accountEpoch:0,repos: [], selectedRepo: null,
   files: [], currentDir: '', selectedPaths: new Set(), busy: false,
-  activityHistory: [], editorPath: null, editorSha: null, uploadJobs:[], uploadRunning:false, uploadRunner:null, reviewRows:[], reviewedRepoName:''
+  activityHistory: [], editorPath: null, editorSha: null, editorMode:'100644', editorOriginalContent:'', editorLoadSequence:0, replacementTargetPath:null, uploadJobs:[], uploadRunning:false, uploadRunner:null, reviewRows:[], reviewedRepoName:''
 };
 
 function showNotice(element, message, type = 'info') {
@@ -43,6 +44,11 @@ function setBusy(value) {
   els.uploadButton.disabled = value || !state.selectedRepo || !includedLocalFiles().length || !canWrite(state.selectedRepo);
   els.refreshRepos.disabled = value;
   els.refreshContents.disabled = value;
+  if(els.createFile)els.createFile.disabled=value||hasPendingRepoUpload();
+  if(els.createFolder)els.createFolder.disabled=value||hasPendingRepoUpload();
+  if(els.deleteSelected)els.deleteSelected.disabled=value||hasPendingRepoUpload()||!canWrite()||!state.selectedPaths.size;
+  if(els.deleteAll)els.deleteAll.disabled=value||hasPendingRepoUpload()||!state.selectedRepo||!canWrite(state.selectedRepo)||!state.files.length;
+  els.replaceFileInput.disabled=value;
   els.chooseFolder.disabled = value;
   els.suggestButton.disabled = value;
   els.reviewChangesButton.disabled = value || !state.selectedRepo || !selectedSourceCount();
@@ -97,10 +103,10 @@ async function createVault(passphrase){const salt=crypto.getRandomValues(new Uin
 async function unlockVault(passphrase,record){const iterations=record.iterations||KDF_ITERATIONS;state.key=await deriveVaultKey(passphrase,b64ToBytes(record.salt),iterations);const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:b64ToBytes(record.iv)},state.key,b64ToBytes(record.ciphertext));const saved=JSON.parse(new TextDecoder().decode(plain));if(Array.isArray(saved.accounts)){state.accounts=saved.accounts;state.activeAccountId=saved.activeAccountId||state.accounts[0]?.id||null;}else{const legacy=saved;if(legacy.username&&legacy.token){const migrated={...legacy,id:newAccountId()};state.accounts=[migrated];state.activeAccountId=migrated.id;}else{state.accounts=[];state.activeAccountId=null;}}state.addingAccount=false;state.credentials={...(state.accounts.find(a=>a.id===state.activeAccountId)||{username:'',token:'',openaiKey:'',selectedRepo:''})};state.vaultExists=true;await persistVaultPayload({schemaVersion:2,accounts:state.accounts,activeAccountId:state.activeAccountId});notifyAccounts();enterApp();}
 
 function enterApp(){els.loginScreen.hidden=true;els.app.hidden=false;els.loginPassword.value='';els.loginConfirm.value='';fillSettingsForm();if(state.credentials.token&&state.credentials.username){els.connectionBadge.querySelector('span').textContent='Connecting…';refreshRepositories();}else{els.connectionBadge.classList.add('offline');els.connectionBadge.querySelector('span').textContent='Setup needed';renderRepoOptions('Save GitHub credentials in Settings');goPage('settings');}}
-async function switchAccount(id){if(state.busy)return;const next=state.accounts.find(a=>a.id===id);if(!next)return;if(state.activeAccountId===id&&!state.addingAccount)return;state.accountEpoch++;state.activeAccountId=id;state.addingAccount=false;state.returnAccountId=null;state.credentials={...next};state.repos=[];state.selectedRepo=null;state.files=[];state.currentDir='';state.selectedPaths.clear();state.reviewRows=[];state.reviewedRepoName='';els.changeReviewPanel.hidden=true;state.repoSearch='';if(els.repoSearch)els.repoSearch.value='';if(els.repoSearchUpload)els.repoSearchUpload.value='';els.filePreviewPanel.hidden=true;fillSettingsForm();renderRepoOptions('Connecting to selected account…');goPage('home');els.connectionBadge.classList.add('offline');els.connectionBadge.querySelector('span').textContent='Connecting…';await persistVaultPayload({schemaVersion:2,accounts:state.accounts,activeAccountId:state.activeAccountId});notifyAccounts();if(state.credentials.token)await refreshRepositories();else{els.connectionBadge.querySelector('span').textContent='Setup needed';goPage('settings');}}
-function addAccount(){if(state.busy||state.addingAccount)return;state.accountEpoch++;state.returnAccountId=state.activeAccountId;state.activeAccountId=null;state.addingAccount=true;state.credentials={username:'',token:'',openaiKey:'',selectedRepo:''};state.repos=[];state.selectedRepo=null;state.files=[];state.selectedPaths.clear();fillSettingsForm();setSettingsStatus('Add another GitHub account. Your existing saved accounts will stay connected.');els.connectionBadge.classList.add('offline');els.connectionBadge.querySelector('span').textContent='Adding account';goPage('settings');notifyAccounts();}
+async function switchAccount(id){if(state.busy)return;const next=state.accounts.find(a=>a.id===id);if(!next||state.activeAccountId===id&&!state.addingAccount)return;if(state.editorPath&&editorIsDirty()&&!window.confirm(`Discard unsaved changes to “${state.editorPath}” before switching accounts?`)){notifyAccounts();return;}state.accountEpoch++;state.activeAccountId=id;state.addingAccount=false;state.returnAccountId=null;state.credentials={...next};state.repos=[];state.selectedRepo=null;state.files=[];state.currentDir='';state.selectedPaths.clear();state.reviewRows=[];state.reviewedRepoName='';els.changeReviewPanel.hidden=true;state.repoSearch='';if(els.repoSearch)els.repoSearch.value='';if(els.repoSearchUpload)els.repoSearchUpload.value='';els.filePreviewPanel.hidden=true;state.editorPath=null;state.editorSha=null;state.editorOriginalContent='';state.editorLoadSequence++;fillSettingsForm();renderRepoOptions('Connecting to selected account…');goPage('home');els.connectionBadge.classList.add('offline');els.connectionBadge.querySelector('span').textContent='Connecting…';await persistVaultPayload({schemaVersion:2,accounts:state.accounts,activeAccountId:state.activeAccountId});notifyAccounts();if(state.credentials.token)await refreshRepositories();else{els.connectionBadge.querySelector('span').textContent='Setup needed';goPage('settings');}}
+function addAccount(){if(state.busy||state.addingAccount)return;if(state.editorPath&&editorIsDirty()&&!window.confirm(`Discard unsaved changes to “${state.editorPath}” before adding an account?`))return;state.accountEpoch++;state.returnAccountId=state.activeAccountId;state.activeAccountId=null;state.addingAccount=true;state.credentials={username:'',token:'',openaiKey:'',selectedRepo:''};state.repos=[];state.selectedRepo=null;state.files=[];state.selectedPaths.clear();fillSettingsForm();setSettingsStatus('Add another GitHub account. Your existing saved accounts will stay connected.');els.connectionBadge.classList.add('offline');els.connectionBadge.querySelector('span').textContent='Adding account';goPage('settings');notifyAccounts();}
 async function cancelAddAccount(){if(state.busy)return;const back=state.returnAccountId;state.addingAccount=false;state.activeAccountId=null;state.returnAccountId=null;const account=state.accounts.find(a=>a.id===back);state.credentials={username:'',token:'',openaiKey:'',selectedRepo:''};fillSettingsForm();notifyAccounts();if(account)await switchAccount(account.id);else goPage('settings');}
-function signOut(){if(state.uploadRunning){showNotice(els.homeNotice,'An upload is running in the background. Let it finish before signing out.','info');return;}if(state.uploadJobs.some(job=>job.status==='queued')&&!window.confirm('There are queued uploads. Signing out will cancel them. Continue?'))return;state.uploadJobs=[];notifyUploadJobs();state.accountEpoch++;state.key=null;state.credentials={username:'',token:'',openaiKey:''};state.repos=[];state.selectedRepo=null;state.files=[];state.selectedPaths.clear();els.settingsUsername.value='';els.settingsToken.value='';els.settingsOpenai.value='';els.app.hidden=true;els.loginScreen.hidden=false;els.loginPassword.value='';els.loginConfirm.value='';els.connectionBadge.classList.add('offline');configureVaultScreen(true);els.loginPassword.focus();}
+function signOut(){if(state.uploadRunning){showNotice(els.homeNotice,'An upload is running in the background. Let it finish before signing out.','info');return;}if(state.editorPath&&editorIsDirty()&&!window.confirm(`Discard unsaved changes to “${state.editorPath}” and sign out?`))return;if(state.uploadJobs.some(job=>job.status==='queued')&&!window.confirm('There are queued uploads. Signing out will cancel them. Continue?'))return;state.uploadJobs=[];notifyUploadJobs();state.accountEpoch++;state.key=null;state.credentials={username:'',token:'',openaiKey:''};state.repos=[];state.selectedRepo=null;state.files=[];state.selectedPaths.clear();els.settingsUsername.value='';els.settingsToken.value='';els.settingsOpenai.value='';els.app.hidden=true;els.loginScreen.hidden=false;els.loginPassword.value='';els.loginConfirm.value='';els.connectionBadge.classList.add('offline');configureVaultScreen(true);els.loginPassword.focus();}
 async function submitVaultForm(event){event.preventDefault();clearNotice(els.loginNotice);const pass=els.loginPassword.value;if(pass.length<10)return showNotice(els.loginNotice,'Use a passphrase with at least 10 characters.','error');els.loginButton.disabled=true;try{if(state.vaultExists){const record=await readVaultRecord();await unlockVault(pass,record);}else{if(pass!==els.loginConfirm.value)return showNotice(els.loginNotice,'Passphrases do not match.','error');await createVault(pass);}}catch(error){state.key=null;showNotice(els.loginNotice,state.vaultExists?'That passphrase is incorrect or the vault is damaged.':'Could not create the vault: '+error.message,'error');}finally{els.loginButton.disabled=false;els.loginButton.textContent=state.vaultExists?'Unlock vault':'Create encrypted vault';}}
 
 // ---- GitHub REST API ----
@@ -147,6 +153,8 @@ function apiRepoPath(repo = state.selectedRepo) {
 function encodeBranch(branch) { return branch.split('/').map(encodeURIComponent).join('/'); }
 function getDefaultBranch(repo = state.selectedRepo) { return repo?.default_branch || 'main'; }
 function canWrite(repo = state.selectedRepo) { return Boolean(repo && (!repo.permissions || repo.permissions.push !== false)); }
+function hasPendingRepoUpload(repo=state.selectedRepo){return Boolean(repo&&state.uploadJobs.some(job=>job.repo.full_name===repo.full_name&&(job.status==='queued'||job.status==='running')));}
+function guardRepoMutation(){if(!hasPendingRepoUpload())return true;showNotice(els.managerNotice,'A project upload for this repository is queued or running. Wait for it to finish before making another commit, to avoid a branch conflict.','info');return false;}
 
 async function getUser() { return githubRequest('/user'); }
 async function fetchAllRepositories(epoch=state.accountEpoch) {
@@ -220,8 +228,11 @@ function updateSelectedRepoUI() {
   els.uploadPermission.textContent = permissionText;
   if (els.uploadPermissionMirror) els.uploadPermissionMirror.textContent = permissionText;
   [els.repoSelect,els.repoSelectUpload].filter(Boolean).forEach(select=>{if(repo)select.value=repo.full_name;});
-  els.deleteSelected.disabled = state.busy || !repo || !canWrite(repo) || state.selectedPaths.size === 0;
-  els.deleteAll.disabled = state.busy || !repo || !canWrite(repo) || state.files.length === 0;
+  const repoBusy=hasPendingRepoUpload(repo);
+  els.deleteSelected.disabled = state.busy || repoBusy || !repo || !canWrite(repo) || state.selectedPaths.size === 0;
+  els.deleteAll.disabled = state.busy || repoBusy || !repo || !canWrite(repo) || state.files.length === 0;
+  if(els.createFile)els.createFile.disabled=state.busy||repoBusy||!canWrite(repo);
+  if(els.createFolder)els.createFolder.disabled=state.busy||repoBusy||!canWrite(repo);
 }
 
 // ---- Repository upload (single tree + commit, preserving other paths) ----
@@ -298,7 +309,7 @@ async function mapConcurrent(items, limit, work, progress) {
   await Promise.all(Array.from({length:Math.min(limit,items.length)},async()=>{while(next<items.length){const i=next++;items[i].sha=await work(items[i]);progress(++done,items.length);}}));
 }
 function uploadJobSnapshot(job){return {id:job.id,projectName:job.projectName,repo:job.repo.full_name,account:job.accountUsername,mode:job.operationLabel||(job.replaceMode?'Replace':'Upload'),status:job.status,progress:job.progress,message:job.message,error:job.error||'',createdAt:job.createdAt};}
-function notifyUploadJobs(){window.dispatchEvent(new CustomEvent('ghpm:upload-jobs',{detail:state.uploadJobs.map(uploadJobSnapshot)}));}
+function notifyUploadJobs(){const repoBusy=hasPendingRepoUpload();if(els.filePreviewPanel&&!els.filePreviewPanel.hidden)els.saveFileEdit.disabled=state.busy||repoBusy||!canWrite()||!editorIsDirty();if(els.createFile)els.createFile.disabled=state.busy||repoBusy||!canWrite();if(els.createFolder)els.createFolder.disabled=state.busy||repoBusy||!canWrite();if(els.deleteSelected)els.deleteSelected.disabled=state.busy||repoBusy||!canWrite()||!state.selectedPaths.size;if(els.deleteAll)els.deleteAll.disabled=state.busy||repoBusy||!canWrite()||!state.files.length;window.dispatchEvent(new CustomEvent('ghpm:upload-jobs',{detail:state.uploadJobs.map(uploadJobSnapshot)}));}
 function updateUploadJob(id,patch){const job=state.uploadJobs.find(item=>item.id===id);if(!job)return;Object.assign(job,patch);notifyUploadJobs();}
 function enqueueUpload(event){
   event.preventDefault();const included=includedLocalFiles();const projectName=selectedProjectName||(selectedLocalFiles[0]?.webkitRelativePath||'').split('/')[0]||els.folderName.textContent||'project';
@@ -382,7 +393,7 @@ function processUploadQueue(){
 function clearCompletedUploadJobs(){state.uploadJobs=state.uploadJobs.filter(job=>job.status==='queued'||job.status==='running');notifyUploadJobs();}
 function retryUploadJob(id){const job=state.uploadJobs.find(item=>item.id===id&&item.status==='failed');if(!job)return;job.status='queued';job.progress=0;job.error='';job.message='Waiting in upload queue';notifyUploadJobs();void processUploadQueue();}
 window.GHPMUploads={retry:retryUploadJob,clearCompleted:clearCompletedUploadJobs};
-window.addEventListener('beforeunload',event=>{if(state.uploadRunning||state.uploadJobs.some(job=>job.status==='queued')){event.preventDefault();event.returnValue='';}});
+window.addEventListener('beforeunload',event=>{if(state.uploadRunning||state.uploadJobs.some(job=>job.status==='queued')||state.editorPath&&editorIsDirty()){event.preventDefault();event.returnValue='';}});
 
 // ---- Repository browser and Git-tree mutations ----
 function repoBranchRefPath(repo=state.selectedRepo) { return `${apiRepoPath(repo)}/git/ref/heads/${encodeBranch(getDefaultBranch(repo))}`; }
@@ -432,8 +443,11 @@ function formatSize(size) {if(!size)return '—';if(size<1024)return `${size} B`
 function renderFileList() {
   els.fileList.replaceChildren();renderBreadcrumbs();
   let {folders,files}=directEntries(state.currentDir);
-  const query=(els.fileSearch?.value||'').trim().toLowerCase();
+  const query=(els.fileSearch?.value||'').trim().toLowerCase();const typeFilter=els.fileTypeFilter?.value||'all';
+  const kind=file=>{const ext=file.path.split('.').pop().toLowerCase();if(/^(js|jsx|ts|tsx|mjs|cjs|py|java|c|h|cpp|go|rs|php|rb|swift|kt|vue|svelte)$/.test(ext))return'code';if(/^(txt|md|mdx|json|jsonc|yml|yaml|toml|xml|csv|log|ini|env|sql|sh|bash)$/.test(ext))return'text';if(/^(png|jpe?g|gif|webp|svg|ico|bmp|avif)$/.test(ext))return'image';return'other';};
   if(query){folders=[];files=state.files.filter(file=>file.path.toLowerCase().includes(query));}
+  if(typeFilter!=='all'){folders=[];files=files.filter(file=>kind(file)===typeFilter);}
+  const sort=els.fileSort?.value||'name-asc';files.sort((a,b)=>sort==='name-desc'?b.path.localeCompare(a.path):sort==='size-desc'?(b.size-a.size)||a.path.localeCompare(b.path):sort==='size-asc'?(a.size-b.size)||a.path.localeCompare(b.path):sort==='type'?a.path.split('.').pop().localeCompare(b.path.split('.').pop())||a.path.localeCompare(b.path):a.path.localeCompare(b.path));
   const visibleCount=folders.length+files.length;
   els.visibleCount.textContent=`${visibleCount} item${visibleCount===1?'':'s'}`;
   els.emptyState.hidden=visibleCount!==0;
@@ -453,37 +467,57 @@ function renderFileList() {
     const glyph=document.createElement('span');glyph.className='file-symbol';glyph.append(iconNode('code'));item.append(check,glyph);
     item.append(makeButton(file.path.split('/').pop(),'file-name-button',()=>previewFile(file),`Preview ${file.path}`));
     const size=document.createElement('span');size.className='file-size';size.textContent=formatSize(file.size);
-    const actions=document.createElement('div');actions.className='file-actions';actions.append(makeButton('Edit','text-action',()=>previewFile(file),`Edit ${file.path}`,'edit-pencil'),makeButton('Move / rename','text-action',()=>moveFile(file),`Move or rename ${file.path}`,'arrow-right'),makeButton('Delete','text-action danger',()=>deletePaths([file.path],`Delete “${file.path}”?`),'Delete file','trash'));
+    const actions=document.createElement('div');actions.className='file-actions';actions.append(makeButton('Edit','text-action',()=>previewFile(file),`Edit ${file.path}`,'edit-pencil'),makeButton('Replace','text-action',()=>pickReplacement(file),`Replace contents of ${file.path}`,'refresh'),makeButton('Move / rename','text-action',()=>moveFile(file),`Move or rename ${file.path}`,'arrow-right'),makeButton('Delete','text-action danger',()=>deletePaths([file.path],`Delete “${file.path}”?`),'Delete file','trash'));
     row.append(item,size,actions);els.fileList.append(row);
   }
   updateSelectedCount();updateSelectedRepoUI();
 }
 function renderSelectAllState(files=directEntries(state.currentDir).files){els.selectVisible.checked=files.length>0&&files.every(file=>state.selectedPaths.has(file.path));els.selectVisible.indeterminate=files.some(file=>state.selectedPaths.has(file.path))&&!els.selectVisible.checked;}
 function updateSelectedCount(){els.selectedCount.textContent=state.selectedPaths.size?`(${state.selectedPaths.size})`:'';els.deleteSelected.disabled=!canWrite()||state.selectedPaths.size===0||state.busy;}
+async function ensureCodeEditor(){if(window.GHPMCodeEditor)return window.GHPMCodeEditor;const {mountCodeEditor}=await import('./src/code-editor.js');const mount=document.getElementById('codeEditorMount');if(!mount)throw new Error('The code editor could not be mounted.');window.GHPMCodeEditor=mountCodeEditor(mount);return window.GHPMCodeEditor;}
+async function setEditorDocument(text,path,markClean=true){
+  const value=text||'';els.previewContent.value=value;
+  if(window.GHPMCodeEditor){const normalized=await window.GHPMCodeEditor.setDocument(value,path,markClean);if(markClean&&normalized!==undefined)state.editorOriginalContent=normalized;return normalized;}
+  else{state.editorOriginalContent=markClean?value:state.editorOriginalContent;els.editorLanguage.textContent='Plain text';return value;}
+}
+function editorIsDirty(){return window.GHPMCodeEditor?window.GHPMCodeEditor.isDirty():els.previewContent.value!==state.editorOriginalContent;}
 async function previewFile(file) {
-  els.filePreviewPanel.hidden=false;els.previewTitle.textContent=file.path;els.previewContent.value='Loading…';
-  state.editorPath=file.path;state.editorSha=file.sha;els.saveFileEdit.disabled=!canWrite();els.editorStatus.textContent='Text files under 1 MB can be edited and saved as a GitHub commit.';
-  try {
-    if(file.size>1024*1024){els.previewContent.value='';els.editorStatus.textContent='Preview/edit is limited to files under 1 MB. Open this file on GitHub instead.';els.saveFileEdit.disabled=true;return;}
-    const data=await githubRequest(`${apiRepoPath()}/contents/${encodeRepoPath(file.path)}?ref=${encodeURIComponent(getDefaultBranch())}`);
-    if(data.encoding!=='base64'||!data.content){els.previewContent.value='';els.editorStatus.textContent='This file cannot be edited as text.';els.saveFileEdit.disabled=true;return;}
-    const binary=atob(data.content.replace(/\n/g,''));const bytes=Uint8Array.from(binary,c=>c.charCodeAt(0));
-    try{els.previewContent.value=new TextDecoder('utf-8',{fatal:true}).decode(bytes);}catch{els.previewContent.value='';els.editorStatus.textContent='Binary or non-UTF-8 file. Editing is unavailable.';els.saveFileEdit.disabled=true;}
-  }catch(error){els.previewContent.value='';els.editorStatus.textContent=error.message;els.saveFileEdit.disabled=true;}
+  if(state.editorPath&&editorIsDirty()&&!window.confirm(`Discard unsaved changes to “${state.editorPath}”?`))return;
+  const loadId=++state.editorLoadSequence;els.filePreviewPanel.hidden=false;els.previewTitle.textContent=file.path;els.editorStatus.textContent='Loading file from GitHub…';els.saveFileEdit.disabled=true;
+  state.editorPath=file.path;state.editorSha=file.sha;state.editorMode=file.mode||'100644';state.editorOriginalContent='';
+  try{
+    await ensureCodeEditor();if(loadId!==state.editorLoadSequence)return;await setEditorDocument('',file.path,true);if(loadId!==state.editorLoadSequence)return;
+    if(file.size>MAX_EDIT_FILE_BYTES){els.editorStatus.textContent='Editor limit is 10 MB per file. Use Replace to upload a new version, or edit this file in a local IDE.';return;}
+    let data;
+    if(file.size>1024*1024)data=await githubRequest(`${apiRepoPath()}/git/blobs/${file.sha}`);
+    else data=await githubRequest(`${apiRepoPath()}/contents/${encodeRepoPath(file.path)}?ref=${encodeURIComponent(getDefaultBranch())}`);
+    if(loadId!==state.editorLoadSequence)return;
+    if(data.encoding!=='base64'||data.content==null){els.editorStatus.textContent='GitHub did not return text contents for this file. Use Replace for binary files.';els.saveFileEdit.disabled=true;return;}
+    const binary=atob(data.content.replace(/\s/g,''));const bytes=Uint8Array.from(binary,c=>c.charCodeAt(0));
+    const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes);state.editorOriginalContent=text;await setEditorDocument(text,file.path,true);
+    els.saveFileEdit.disabled=!canWrite()||!text.length&&file.size>0;
+    if(file.size===0)els.saveFileEdit.disabled=!canWrite();
+    els.editorStatus.textContent=`Loaded ${formatSize(file.size)} · edits are kept here until you save a GitHub commit.`;
+  }catch(error){if(loadId!==state.editorLoadSequence)return;await setEditorDocument('',file.path,true).catch(()=>{});els.editorStatus.textContent=/decode|encoded|character/i.test(error.message)?'This is a binary or non-UTF-8 file. Use Replace to upload a new version.':error.message;els.saveFileEdit.disabled=true;}
 }
 async function saveEditedFile() {
-  if(!state.editorPath||!canWrite())return;
-  const path=state.editorPath;els.saveFileEdit.disabled=true;els.editorStatus.textContent='Saving a Git commit…';
+  if(!state.editorPath||!canWrite())return;if(!guardRepoMutation())return;
+  const path=state.editorPath;const text=window.GHPMCodeEditor?.getValue()??els.previewContent.value;
+  if(text===state.editorOriginalContent){els.saveFileEdit.disabled=true;return;}
+  const bytes=new TextEncoder().encode(text);if(bytes.length>MAX_EDIT_FILE_BYTES){els.editorStatus.textContent='The edited file exceeds the 10 MB editor limit. Save a smaller version or use Replace with a file under the upload limit.';els.saveFileEdit.disabled=true;return;}
+  els.saveFileEdit.disabled=true;els.editorStatus.textContent='Saving a Git commit…';setBusy(true);
   try{
-    const bytes=new TextEncoder().encode(els.previewContent.value);
     const blob=await githubRequest(`${apiRepoPath()}/git/blobs`,{method:'POST',body:jsonBody({content:fileBase64(bytes),encoding:'base64'})});
-    await makeCommit([{path,mode:'100644',type:'blob',sha:blob.sha}],`Edit ${path}`);
-    els.editorStatus.textContent='Saved to GitHub.';showNotice(els.managerNotice,`Saved changes to ${path}.`,'success');await refreshContents();
+    await makeCommit([{path,mode:state.editorMode||'100644',type:'blob',sha:blob.sha}],`Edit ${path}`);
+    state.editorOriginalContent=text;window.GHPMCodeEditor?.markClean(text);
+    els.editorStatus.textContent='Saved as a GitHub commit.';showNotice(els.managerNotice,`Saved changes to ${path}.`,'success');await refreshContents();
+    state.editorSha=state.files.find(item=>item.path===path)?.sha||blob.sha;
   }catch(error){els.editorStatus.textContent=error.message;showNotice(els.managerNotice,error.message,'error');}
-  finally{els.saveFileEdit.disabled=!canWrite();}
+  finally{setBusy(false);if(window.GHPMCodeEditor)els.saveFileEdit.disabled=!canWrite()||!editorIsDirty();else els.saveFileEdit.disabled=!canWrite()||els.previewContent.value===state.editorOriginalContent;}
 }
+
 async function createFile() {
-  if(!canWrite())return showNotice(els.managerNotice,'Select a repository with write access first.','error');
+  if(!canWrite())return showNotice(els.managerNotice,'Select a repository with write access first.','error');if(!guardRepoMutation())return;
   const path=window.prompt('New file path (for example, docs/notes.md):');if(path===null)return;
   const clean=path.trim().replace(/^\/+/, '');if(!clean||clean.split('/').some(part=>!part||part==='.'||part==='..'))return showNotice(els.managerNotice,'Enter a valid relative file path.','error');
   if(state.files.some(file=>file.path===clean)&&!window.confirm(`“${clean}” already exists. Replace its current contents?`))return;
@@ -496,6 +530,31 @@ async function createFile() {
     showNotice(els.managerNotice,`Created ${clean}.`,'success');await refreshContents();
   }catch(error){showNotice(els.managerNotice,error.message,'error');}
 }
+async function pickReplacement(file){if(!canWrite())return showNotice(els.managerNotice,'Select a repository with write access before replacing files.','error');if(!guardRepoMutation())return;if(state.editorPath===file.path&&editorIsDirty()){if(!window.confirm(`Discard unsaved editor changes before replacing “${file.path}”?`))return;await setEditorDocument(state.editorOriginalContent,file.path,true);}state.replacementTargetPath=file.path;els.replaceFileInput.value='';els.replaceFileInput.click();}
+async function uploadReplacement(file){
+  const path=state.replacementTargetPath;state.replacementTargetPath=null;if(!path||!file)return;
+  if(file.size>MAX_FILE_BYTES)return showNotice(els.managerNotice,`Replacement exceeds the 95 MB per-file limit.`, 'error');
+  if(!window.confirm(`Replace “${path}” in ${state.selectedRepo.full_name} with “${file.name}”? This creates a GitHub commit.`))return;
+  setBusy(true);setManagerMessage(`Replacing ${path}…`);
+  try{const bytes=new Uint8Array(await file.arrayBuffer());const blob=await githubRequest(`${apiRepoPath()}/git/blobs`,{method:'POST',body:jsonBody({content:fileBase64(bytes),encoding:'base64'})});const mode=state.files.find(item=>item.path===path)?.mode||'100644';await makeCommit([{path,mode,type:'blob',sha:blob.sha}],`Replace ${path}`);showNotice(els.managerNotice,`Replaced ${path}.`,'success');await refreshContents();if(state.editorPath===path){const updated=state.files.find(item=>item.path===path);if(updated)await previewFile(updated);}}
+  catch(error){showNotice(els.managerNotice,error.message,'error');}
+  finally{setBusy(false);updateSelectedRepoUI();}
+}
+async function createFolder(){
+  if(!canWrite())return showNotice(els.managerNotice,'Select a repository with write access first.','error');if(!guardRepoMutation())return;
+  const entered=window.prompt('Folder path to create (for example, docs/guides):',state.currentDir?`${state.currentDir}/`: '');if(entered===null)return;
+  const clean=entered.trim().replace(/^\/+|\/+$/g,'');if(!clean||clean.split('/').some(part=>!part||part==='.'||part==='..'))return showNotice(els.managerNotice,'Enter a valid relative folder path without . or .. segments.','error');
+  const placeholder=`${clean}/.gitkeep`;if(state.files.some(file=>file.path.startsWith(`${clean}/`)))return showNotice(els.managerNotice,'That folder already exists.','info');
+  setBusy(true);setManagerMessage(`Creating ${clean}…`);
+  try{
+    let ref;try{ref=await githubRequest(repoBranchRefPath());}catch(error){if(!/git repository is empty|repository is empty/i.test(error.message))throw error;}
+    if(!ref)await githubRequest(`${apiRepoPath()}/contents/${encodeRepoPath(placeholder)}`,{method:'PUT',body:jsonBody({message:`Create folder ${clean}`,content:''})});
+    else{const blob=await githubRequest(`${apiRepoPath()}/git/blobs`,{method:'POST',body:jsonBody({content:'',encoding:'utf-8'})});await makeCommit([{path:placeholder,mode:'100644',type:'blob',sha:blob.sha}],`Create folder ${clean}`);}
+    showNotice(els.managerNotice,`Created ${clean} with a .gitkeep placeholder so GitHub tracks it.`,'success');await refreshContents();
+  }catch(error){showNotice(els.managerNotice,error.message,'error');}
+  finally{setBusy(false);updateSelectedRepoUI();}
+}
+
 async function refreshHistory() {
   if(!state.selectedRepo){els.historySummary.textContent='Select a repository to load its history.';els.historyList.replaceChildren();return;}
   els.historySummary.textContent=`Loading recent commits for ${state.selectedRepo.full_name}…`;els.historyList.replaceChildren();els.historyEmpty.hidden=true;
@@ -529,7 +588,7 @@ async function makeCommit(changes,message) {
 }
 async function runMutation(paths,changes,message,confirmText) {
   if(!paths.length)return;
-  if(!canWrite())return showNotice(els.managerNotice,'This token cannot write to the selected repository.','error');
+  if(!canWrite())return showNotice(els.managerNotice,'This token cannot write to the selected repository.','error');if(!guardRepoMutation())return;
   if(!window.confirm(confirmText))return;
   setBusy(true);showNotice(els.managerNotice,'Committing repository change…','info');
   try{await makeCommit(changes,message);showNotice(els.managerNotice,`Completed: ${message}`,'success');await refreshContents();}
@@ -629,8 +688,10 @@ els.refreshRepos.addEventListener('click',()=>refreshRepositories());
 document.querySelectorAll('[data-refresh-repos]').forEach(button=>button.addEventListener('click',()=>refreshRepositories()));
 document.querySelectorAll('[data-go]').forEach(button=>button.addEventListener('click',()=>{if(button.dataset.replace==='true'){const radio=document.querySelector('input[name=uploadMode][value=replace]');if(radio)radio.checked=true;}goPage(button.dataset.go);}));
 [els.repoSelect,els.repoSelectUpload].filter(Boolean).forEach(select=>select.addEventListener('change',()=>{
-  state.selectedRepo=state.repos.find(repo=>repo.full_name===select.value)||null;
-  state.credentials.selectedRepo=state.selectedRepo?.full_name||'';state.files=[];state.currentDir='';state.selectedPaths.clear();state.reviewRows=[];state.reviewedRepoName='';els.changeReviewPanel.hidden=true;els.filePreviewPanel.hidden=true;
+  const nextRepo=state.repos.find(repo=>repo.full_name===select.value)||null;
+  if(state.editorPath&&editorIsDirty()&&state.selectedRepo?.full_name!==nextRepo?.full_name&&!window.confirm(`Discard unsaved changes to “${state.editorPath}” before switching repositories?`)){[els.repoSelect,els.repoSelectUpload].filter(Boolean).forEach(item=>item.value=state.selectedRepo?.full_name||'');return;}
+  state.selectedRepo=nextRepo;
+  state.credentials.selectedRepo=state.selectedRepo?.full_name||'';state.files=[];state.currentDir='';state.selectedPaths.clear();state.reviewRows=[];state.reviewedRepoName='';els.changeReviewPanel.hidden=true;els.filePreviewPanel.hidden=true;state.editorPath=null;state.editorSha=null;state.editorOriginalContent='';state.editorLoadSequence++;
   updateSelectedRepoUI();if(state.selectedRepo&&document.querySelector('[data-page-panel="manager"]').classList.contains('active'))refreshContents();
   if(state.selectedRepo&&document.querySelector('[data-page-panel="history"]').classList.contains('active'))refreshHistory();
   if(state.selectedRepo&&state.key)saveEncryptedSettings(state.credentials).catch(()=>{});
@@ -652,12 +713,19 @@ els.folderInput.addEventListener('change',()=>{
 els.excludePatterns.addEventListener('input',()=>{state.reviewRows=[];state.reviewedRepoName='';els.changeReviewPanel.hidden=true;updateLocalSelection();});els.uploadForm.addEventListener('submit',enqueueUpload);document.getElementById('suggestButton').addEventListener('click',suggestExclusions);
 els.refreshContents.addEventListener('click',refreshContents);
 els.refreshHistory.addEventListener('click',refreshHistory);
-els.fileSearch.addEventListener('input',renderFileList);
-els.createFile.addEventListener('click',createFile);
+[els.fileSearch,els.fileTypeFilter,els.fileSort].filter(Boolean).forEach(control=>control.addEventListener(control===els.fileSearch?'input':'change',renderFileList));
+els.createFile.addEventListener('click',createFile);els.createFolder.addEventListener('click',createFolder);
+els.replaceFileInput.addEventListener('change',()=>{const file=els.replaceFileInput.files?.[0];els.replaceFileInput.value='';void uploadReplacement(file);});
+window.addEventListener('ghpm:editor-state',event=>{const detail=event.detail||{};if(detail.value!==undefined)els.previewContent.value=detail.value;els.editorLanguage.textContent=detail.language||'Plain text';els.editorPosition.textContent=`Ln ${detail.line||1}, Col ${detail.column||1}`;const chars=detail.charLength||0,tooLarge=chars>MAX_EDIT_FILE_BYTES;els.saveFileEdit.disabled=!canWrite()||hasPendingRepoUpload()||!detail.dirty||state.busy||tooLarge;els.editorStatus.textContent=tooLarge?'Editor save limit is about 10 MB of text. Reduce the file or use Replace to upload a file under the per-file limit.':hasPendingRepoUpload()?'A project upload for this repository is queued/running. Save after it finishes to avoid commit conflicts.':detail.dirty?`Unsaved changes · about ${formatSize(chars)} · Ctrl/Cmd+S to commit`:'No unsaved changes · search, edit, then save to commit on GitHub.';});
+window.addEventListener('ghpm:editor-save',()=>{if(!els.filePreviewPanel.hidden&&!els.saveFileEdit.disabled)void saveEditedFile();});
+els.editorFindReplace.addEventListener('click',()=>window.GHPMCodeEditor?.findReplace());
+els.editorWordWrap.addEventListener('change',()=>window.GHPMCodeEditor?.setWrapping(els.editorWordWrap.checked));
+els.editorCopyPath.addEventListener('click',async()=>{if(!state.editorPath)return;try{await navigator.clipboard.writeText(state.editorPath);showNotice(els.managerNotice,`Copied ${state.editorPath}.`,'success');}catch{showNotice(els.managerNotice,'Clipboard access was denied by the browser.','error');}});
+els.editorDownload.addEventListener('click',()=>{if(!state.editorPath)return;const blob=new Blob([window.GHPMCodeEditor?.getValue()??els.previewContent.value],{type:'text/plain;charset=utf-8'});const link=document.createElement('a');link.href=URL.createObjectURL(blob);link.download=state.editorPath.split('/').pop();link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);});
 els.saveFileEdit.addEventListener('click',saveEditedFile);
-els.selectVisible.addEventListener('change',()=>{const query=(els.fileSearch.value||'').trim().toLowerCase();const files=query?state.files.filter(file=>file.path.toLowerCase().includes(query)):directEntries(state.currentDir).files;files.forEach(file=>els.selectVisible.checked?state.selectedPaths.add(file.path):state.selectedPaths.delete(file.path));renderFileList();});
+els.selectVisible.addEventListener('change',()=>{const query=(els.fileSearch.value||'').trim().toLowerCase(),type=els.fileTypeFilter.value;let files=query?state.files.filter(file=>file.path.toLowerCase().includes(query)):directEntries(state.currentDir).files;const kind=file=>{const ext=file.path.split('.').pop().toLowerCase();if(/^(js|jsx|ts|tsx|mjs|cjs|py|java|c|h|cpp|go|rs|php|rb|swift|kt|vue|svelte)$/.test(ext))return'code';if(/^(txt|md|mdx|json|jsonc|yml|yaml|toml|xml|csv|log|ini|env|sql|sh|bash)$/.test(ext))return'text';if(/^(png|jpe?g|gif|webp|svg|ico|bmp|avif)$/.test(ext))return'image';return'other';};if(type!=='all')files=files.filter(file=>kind(file)===type);files.forEach(file=>els.selectVisible.checked?state.selectedPaths.add(file.path):state.selectedPaths.delete(file.path));renderFileList();});
 els.deleteSelected.addEventListener('click',()=>deletePaths([...state.selectedPaths],`Delete ${state.selectedPaths.size} selected file${state.selectedPaths.size===1?'':'s'} from ${state.selectedRepo?.full_name}?`));
-els.deleteAll.addEventListener('click',deleteAllContents);els.closePreview.addEventListener('click',()=>{els.filePreviewPanel.hidden=true;});
+els.deleteAll.addEventListener('click',deleteAllContents);els.closePreview.addEventListener('click',()=>{if(editorIsDirty()&&!window.confirm(`Discard unsaved changes to “${state.editorPath}”?`))return;els.filePreviewPanel.hidden=true;state.editorPath=null;state.editorSha=null;state.editorOriginalContent='';state.editorLoadSequence++;});
 
 let deferredInstallPrompt=null;
 window.addEventListener('beforeinstallprompt',event=>{event.preventDefault();deferredInstallPrompt=event;});
